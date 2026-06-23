@@ -4,24 +4,6 @@
 
 > Transform your understanding of CI/CD, Infrastructure Automation, and DevOps best practices through hands-on examples.
 
----
-
-## 📚 Table of Contents
-
-- [Overview](#overview)
-- [Learning Objectives](#learning-objectives)
-- [Architecture](#architecture)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Running Jenkins](#running-jenkins)
-- [Pipeline Examples](#pipeline-examples)
-- [Common Commands](#common-commands)
-- [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [References](#references)
-
----
-
 ## 📖 Overview
 
 This repository is a **complete, production-ready Jenkins learning platform**. It is designed to take you from a beginner to an intermediate DevOps practitioner by covering:
