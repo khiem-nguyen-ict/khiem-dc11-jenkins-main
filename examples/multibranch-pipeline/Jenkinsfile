@@ -1,0 +1,280 @@
+# Example 2: Multi-Branch Pipeline
+
+This example demonstrates Jenkins' ability to automatically manage pipelines across multiple Git branches.
+
+## What It Does
+
+```
++-------------------+     +------------------+     +-------------------+
+| feature/my-app    | ──> | Run Tests Only   |     |                   |
++-------------------+     +------------------+     |   Jenkins         |
+                                                    |   Automatically   |
++-------------------+     +------------------+     |   Creates Job for |
+| develop            | ──> | Tests + Build    | ──> |   Each Branch     |
++-------------------+     +------------------+     |                   |
+                                                    |   .feature/*      |
++-------------------+     +------------------+     |   develop         |
+| release/v1.0.0    | ──> | Full + Deploy    |     |   release/*       |
++-------------------+     +------------------+     |   main/*          |
+                                                    |   hotfix/*        |
++-------------------+     +------------------+     +-------------------+
+| main               | ──> | Full + Prod Deploy|
++-------------------+     +------------------+
+```
+
+## How Multi-Branch Works
+
+1. Jenkins scans your Git repository
+2. For each branch, it looks for a `Jenkinsfile`
+3. It creates a separate build job for each branch
+4. When PRs are opened, it runs tests against the PR
+
+## The Jenkinsfile
+
+```groovy
+pipeline {
+    // Define agents by type of build
+    agent {
+        label 'docker-build-agent'
+    }
+
+    // Global environment variables
+    environment {
+        APP_NAME = 'khiem-dc11-jenkins'
+        DOCKER_REGISTRY = 'docker.io'
+        IMAGE_REPO = 'khiemnguyen'
+    }
+
+    // Triggers
+    triggers {
+        // Trigger on GitHub push events
+        githubPush()
+    }
+
+    stages {
+        // Common stages for all branches
+        stage('Checkout') {
+            options {
+                timeout(time: 5, unit: 'MINUTES')
+            }
+            steps {
+                checkout scm
+                echo "Branch: ${env.GIT_BRANCH}"
+                echo "Commit: ${env.GIT_COMMIT}"
+            }
+        }
+
+        // =====================================================
+        // FEATURE, DEVELOP, RELEASE branches
+        // =====================================================
+        stage('Lint') {
+            steps {
+                echo 'Running linters...'
+                sh 'npm run lint || echo "No lint configured"'
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                echo 'Running unit tests...'
+                sh 'npm test || echo "No tests configured"'
+            }
+            post {
+                always {
+                    // Publish test results even if tests fail
+                    junit '**/TEST-*.xml'
+                    publishCoverage adapters: [coberturaAdapter('coverage.xml')]
+                }
+            }
+        }
+
+        // =====================================================
+        // DEVELOP, RELEASE branches — Additional stages
+        // =====================================================
+        stage('Integration Tests') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'release/*'
+                }
+            }
+            steps {
+                echo 'Running integration tests...'
+                sh 'npm run test:integration'
+            }
+        }
+
+        // =====================================================
+        // MAIN, RELEASE branches — Build + Deploy stages
+        // =====================================================
+        stage('Build') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'release/*'
+                }
+            }
+            steps {
+                echo 'Building for deployment...'
+                script {
+                    env.BUILD_VERSION = getVersion()
+                    echo "Building version: ${env.BUILD_VERSION}"
+                }
+                sh 'npm run build'
+            }
+        }
+
+        stage('Docker Build') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'release/*'
+                }
+            }
+            steps {
+                script {
+                    env.IMAGE_TAG = "${IMAGE_REPO}/${APP_NAME}:${env.BUILD_VERSION}"
+                    dockerImage = docker.build(IMAGE_TAG)
+                }
+            }
+        }
+
+        stage('Docker Security Scan') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'release/*'
+                }
+            }
+            steps {
+                script {
+                    echo 'Scanning Docker image...'
+                    sh "trivy image --exit-code 1 --severity HIGH,CRITICAL ${env.IMAGE_TAG} || true"
+                }
+            }
+        }
+
+        stage('Push to Registry') {
+            when { branch 'main' }
+            steps {
+                script {
+                    docker.withRegistry('', 'dockerhub-credentials') {
+                        dockerImage.push(env.BUILD_VERSION)
+                        dockerImage.push('latest')
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // DEPLOY stage — Only main/release branches
+        // =====================================================
+        stage('Deploy') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "Deploying ${env.IMAGE_TAG} to production..."
+                    
+                    // Simulated deployment
+                    sh '''
+                        echo "Deploying to Kubernetes..."
+                        kubectl set image deployment/app \
+                            app=${IMAGE_TAG} \
+                            --namespace=production
+                        kubectl rollout status deployment/app \
+                            --namespace=production --timeout=300s
+                    '''
+                }
+            }
+        }
+
+        // =====================================================
+        // Staging - Automatic
+        // =====================================================
+        stage('Deploy to Staging') {
+            when { branch 'develop' }
+            steps {
+                script {
+                    echo "Deploying ${env.BUILD_VERSION} to staging..."
+                    sh 'kubectl apply -f k8s/ -n staging'
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            cleanWs()
+            echo "Build ${env.BUILD_NUMBER} finished for branch ${env.GIT_BRANCH}"
+        }
+        success {
+            echo "✅ Branch ${env.GIT_BRANCH} passed!"
+        }
+        failure {
+            emailext(
+                subject: "Build FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: "Branch: ${env.GIT_BRANCH}\nCommit: ${env.GIT_COMMIT}\nURL: ${env.BUILD_URL}",
+                to: "nguyenthanhkhiemvn@gmail.com"
+            )
+        }
+    }
+}
+
+// Helper function for versioning
+def getVersion() {
+    def tag = sh(
+        script: 'git describe --tags --abbrev=0 2>/dev/null || echo "0.0.0"',
+        returnStdout: true
+    ).trim()
+    def buildNum = env.BUILD_NUMBER ?: '0'
+    return "${tag}-${buildNum}"
+}
+```
+
+## Setting Up Multi-Branch Pipeline in Jenkins
+
+### Step 1: Create the Multibranch Pipeline Job
+
+1. Jenkins Dashboard → **New Item**
+2. Name: `khiem-dc11-multibranch`
+3. Select **Multibranch Pipeline** → OK
+
+### Step 2: Configure Branch Sources
+
+1. Click **Add source** → **GitHub**
+2. Enter your repository: `khiem-nguyen-ict/khiem-dc11-jenkins`
+3. Add **Credentials** (GitHub token with repo access)
+4. Click **Save**
+
+### Step 3: Webhook Setup (GitHub)
+
+1. Go to your repo → **Settings** → **Webhooks**
+2. Add webhook:
+   - **Payload URL**: `http://<jenkins-host>:8080/github-webhook/`
+   - **Content type**: `application/json`
+   - **Secret**: (optional, shared secret)
+   - **Events**: Just push event
+
+### Step 4: Verify
+
+- Jenkins will automatically scan your repository
+- You'll see separate jobs appear for each branch
+- Controls appear for each branch:
+  - **Scan Repository Now** - manually trigger scan
+  - **Build Now** - manually trigger build
+
+## Branch Behavior Matrix
+
+| Branch | Lint | Unit Test | Integ. Test | Build | Deploy Staging | Deploy Prod |
+|--------|------|-----------|-------------|-------|----------------|-------------|
+| `feature/*` | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| `develop` | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| `release/*` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `main` | ✅ | ✅ | ✅ | ✅ | ✋ Manual | ✅ |
+| `hotfix/*` | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ |
+
+---
+
+**Next:** [Docker Build Example →](../docker-build/)

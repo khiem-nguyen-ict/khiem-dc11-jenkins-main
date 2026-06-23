@@ -1,0 +1,174 @@
+# Example 1: Simple Pipeline
+
+This is the simplest Jenkins pipeline that demonstrates the core CI workflow.
+
+## What It Does
+
+```
+Checkout → Build → Test → Package
+```
+
+- **Checkout**: Pulls source code from GitHub
+- **Build**: Installs dependencies and compiles
+- **Test**: Runs automated tests
+- **Package**: Creates deployable artifact
+
+## How It Works
+
+```groovy
+pipeline {
+    agent any
+
+    // Available in ALL stages
+    environment {
+        APP_NAME = 'simple-app'
+        NODE_VERSION = '20'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo 'Cloning repository...'
+                checkout scm
+                echo "Checked out: ${env.GIT_COMMIT}"
+            }
+        }
+
+        stage('Build') {
+            steps {
+                echo 'Installing dependencies...'
+                sh 'npm ci'
+                
+                echo 'Building application...'
+                sh 'npm run build'
+                
+                echo 'Build complete!'
+            }
+        }
+
+        stage('Test') {
+            steps {
+                echo 'Running tests...'
+                // Run unit tests; fail stage if tests fail
+                sh 'npm test'
+                
+                // Also publish test results in Jenkins UI
+                junit '**/junit-*.xml'
+            }
+        }
+
+        stage('Package') {
+            steps {
+                echo 'Packaging artifact...'
+                sh '''
+                    mkdir -p dist
+                    cp -r build dist/
+                    tar -czf dist/${APP_NAME}-${BUILD_NUMBER}.tar.gz dist/
+                '''
+                
+                // Archive for download from Jenkins UI
+                archiveArtifacts artifacts: 'dist/*.tar.gz', fingerprint: true
+            }
+        }
+    }
+
+    post {
+        always {
+            echo 'Pipeline finished. Cleaning up...'
+            cleanWs()
+        }
+        success {
+            echo '✅ Build successful!'
+        }
+        failure {
+            echo '❌ Build failed!'
+        }
+    }
+}
+```
+
+## Running This Example
+
+### In Jenkins
+
+1. Go to Jenkins Dashboard → New Item
+2. Enter name: `simple-pipeline`
+3. Select **Pipeline** → OK
+4. In Pipeline section:
+   - Definition: **Pipeline script**
+   - Paste the content of this `Jenkinsfile`
+5. Click **Save** → **Build Now**
+
+### Expected Output
+
+```text
+[Pipeline] stage
+[Pipeline] { (Checkout)
+[Pipeline] echo
+Cloning repository...
+[Pipeline] git
+Fetching changes from the remote Git repository
+[Pipeline] echo
+Checked out: a1b2c3d4...
+[Pipeline] }
+[Pipeline] // stage
+[Pipeline] stage
+...
+```
+
+## What You Learn
+
+| Concept | Line/Method |
+|---------|-------------|
+| Pipeline structure | `pipeline { }` |
+| Agent selection | `agent any` |
+| Environment variables | `environment { }` |
+| Stages | `stage('Name') { }` |
+| Shell commands | `sh 'npm test'` |
+| Checkout code | `checkout scm` |
+| Archive artifacts | `archiveArtifacts` |
+| Publish results | `junit` |
+| Post actions | `post { success { } }` |
+
+## Extending This Example
+
+### Add a Docker Build
+
+Add this stage after `Package`:
+
+```groovy
+stage('Docker Build') {
+    steps {
+        script {
+            echo 'Building Docker image...'
+            def image = docker.build("${env.APP_NAME}:${env.BUILD_NUMBER}")
+            
+            // Run tests inside container
+            image.inside {
+                sh 'npm test'
+            }
+        }
+    }
+}
+```
+
+### Add Slack Notification
+
+```groovy
+post {
+    success {
+        slackSend(channel: '#ci',
+                  color: 'good',
+                  message: "Build passed: ${env.JOB_NAME} #${env.BUILD_NUMBER}")
+    }
+    failure {
+        slackSend(channel: '#ci',
+                  color: 'danger',
+                  message: "Build failed: ${env.JOB_NAME} #${env.BUILD_NUMBER}")
+    }
+}
+```
+
+---
+
+**Next:** [Multi-Branch Pipeline Example →](../multibranch-pipeline/)

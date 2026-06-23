@@ -1,0 +1,200 @@
+// =============================================================================
+// Pipeline 1: Terraform CI Pipeline (Pull Request Workflow)
+// =============================================================================
+// Purpose:
+//   This pipeline is triggered via webhook when a Pull Request is opened or
+//   updated. It validates Terraform code, generates a plan, and emails the
+//   plan output to the commit author for review.
+//
+// Trigger:
+//   GitHub webhook (PR events) → GenericTrigger → This Pipeline
+//
+// What it does:
+//   1. Receives webhook payload with PR branch info
+//   2. Clones the Terraform repository at the PR branch
+//   3. Identifies the commit author email
+//   4. Runs terraform fmt, init, validate, plan
+//   5. Emails the plan output to the commit author
+//
+// When to use:
+//   - During PR reviews to verify infrastructure changes
+//   - To catch Terraform syntax errors before merge
+//   - To give reviewers visibility into planned infrastructure changes
+//
+// Common mistakes:
+//   - Forgetting to configure the webhook secret/token in GitHub
+//   - Using a credentialsId that doesn't match the Jenkins credential ID
+//   - Not giving the Jenkins agent access to Terraform state backend
+//   - Missing GitHub Personal Access Token permissions (repo scope)
+//
+// Production considerations:
+//   - In production, add a separate 'terraform plan -out=tfplan' and
+//     'terraform show -json tfplan' for review in a UI
+//   - Consider integrating with Atlantis or env0 for advanced collaboration
+//   - Add approval gates before allowing PR merge
+//   - Use remote state (S3/GCS) with state locking (DynamoDB)
+// =============================================================================
+
+pipeline {
+    // Use any available agent - in production, use a labeled agent with
+    // Terraform pre-installed (e.g., agent { label 'terraform' })
+    agent any
+
+    // =====================================================================
+    // CONFIGURATION - CUSTOMIZE THESE VALUES FOR YOUR ENVIRONMENT
+    // =====================================================================
+    // To configure:
+    //   1. Create a GitHub credential in Jenkins:
+    //      Jenkins → Credentials → System → Global → Add Credentials
+    //      Kind: Username with password (or SSH Username with private key)
+    //      Username: your-github-username
+    //      Password: GitHub Personal Access Token (with repo scope)
+    //      ID: TERRAFORM_GIT_CREDENTIALS_ID  <-- Use this ID below
+    //
+    //   2. Set TERRAFORM_REPO_URL to your Terraform repository
+    //      Example: https://github.com/khiem-nguyen-ict/khiem-dc11-terraform.git
+    // =====================================================================
+    environment {
+        // -----------------------------------------------------------------
+        // Git Repository Configuration
+        // -----------------------------------------------------------------
+        // TODO: Replace with your Terraform repository URL
+        // The repository URL to clone for Terraform CI operations
+        // Example: https://github.com/<YOUR_GITHUB_ORG>/<YOUR_TERRAFORM_REPO>.git
+        TERRAFORM_REPO_URL = 'https://github.com/khiem-nguyen-ict/khiem-dc11-terraform.git'
+
+        // TODO: Replace with your Jenkins Credentials ID for Git access
+        // How to find/create this:
+        //   1. Go to Jenkins → Manage Jenkins → Credentials
+        //   2. Click "System" → "Global credentials"
+        //   3. Click "Add Credentials"
+        //   4. Kind: "Username with password"
+        //   5. Username: your-github-username
+        //   6. Password: GitHub Personal Access Token (classic) with 'repo' scope
+        //   7. ID: terraform-repo-credentials  <-- copy this ID here
+        // Common mistake: Using 'git' as username (use your actual GitHub username)
+        TERRAFORM_GIT_CREDENTIALS_ID = 'terraform-repo-credentials'
+
+        // -----------------------------------------------------------------
+        // Email Configuration
+        // -----------------------------------------------------------------
+        // TODO: Set your email for notifications
+        // Configured in Jenkins → Manage Jenkins → Configure System → E-mail Notification
+        EMAIL_SUBJECT_PREFIX = '[Terraform CI] Plan Output'
+
+        // =====================================================================
+        // END OF CONFIGURATION - No need to edit below unless customizing
+        // =====================================================================
+    }
+
+    stages {
+        // =====================================================================
+        // Stage: Run Terraform Code On Pipeline 1
+        // =====================================================================
+        // This stage:
+        //   - Clones the repository at the PR branch
+        //   - Extracts the commit author's email
+        //   - Runs terraform fmt, init, validate, plan
+        //   - Emails the plan output for review
+        // =====================================================================
+        stage('Run Terraform Code On Pipeline 1') {
+            steps {
+                // -----------------------------------------------------------------
+                // Step 1: Clone the Terraform repository
+                // -----------------------------------------------------------------
+                // TODO: Ensure TERRAFORM_REPO_URL and TERRAFORM_GIT_CREDENTIALS_ID
+                // are configured above before running this pipeline.
+                //
+                // $ref comes from the webhook trigger ($.pull_request.base.ref)
+                // It represents the target branch of the Pull Request
+                git branch: '$ref',
+                    credentialsId: "${TERRAFORM_GIT_CREDENTIALS_ID}",
+                    url: "${TERRAFORM_REPO_URL}"
+
+                // List files to verify clone worked
+                sh "ls -lat"
+
+                // -----------------------------------------------------------------
+                // Step 2: Get the git committer email
+                // -----------------------------------------------------------------
+                // Why: We need to email the plan output to the person who
+                //      submitted the PR so they can review planned changes.
+                // Common mistake: Using %cn (name) instead of %ae (email)
+                script {
+                    GIT_COMMIT_EMAIL = sh (
+                        script: 'git --no-pager show -s --format=\'%ae\'',
+                        returnStdout: true
+                    ).trim()
+                    echo "Git committer email: ${GIT_COMMIT_EMAIL}"
+                }
+
+                // -----------------------------------------------------------------
+                // Step 3: Run Terraform commands
+                // -----------------------------------------------------------------
+                // NOTE: These commands assume:
+                //   - Terraform is installed on the agent
+                //   - Backend configuration is in the repo (or passed via -backend-config)
+                //   - The agent has network access to the backend (S3, GCS, etc.)
+
+                // terraform fmt - checks and fixes formatting
+                // Production note: In CI, use 'terraform fmt -check' to fail on bad formatting
+                sh "terraform fmt"
+
+                // terraform init - initializes the working directory
+                // -reconfigure: forces re-initialization even if already initialized
+                // Production note: Point to a remote backend with state locking
+                sh "terraform init -reconfigure"
+
+                // terraform validate - validates the configuration
+                // Returns non-zero exit code if validation fails
+                sh "terraform validate"
+
+                // -----------------------------------------------------------------
+                // Step 4: Generate Terraform plan
+                // -----------------------------------------------------------------
+                // Capture the plan output for email
+                script {
+                    TERRAFORM_PLAN_OUTPUT = sh (
+                        script: 'terraform plan',
+                        returnStdout: true
+                    ).trim()
+                }
+
+                // -----------------------------------------------------------------
+                // Step 5: Email the plan output
+                // -----------------------------------------------------------------
+                // TODO: Configure email in Jenkins:
+                //   Jenkins → Manage Jenkins → Configure System → E-mail Notification
+                //   Set SMTP server (e.g., smtp.gmail.com, smtp.mailgun.org)
+                emailext body: TERRAFORM_PLAN_OUTPUT,
+                    subject: "${EMAIL_SUBJECT_PREFIX}: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                    to: GIT_COMMIT_EMAIL
+            }
+        }
+    }
+
+    // =====================================================================
+    // Post-build actions
+    // =====================================================================
+    post {
+        always {
+            echo 'Pipeline 1 completed. Cleaning up workspace...'
+            cleanWs()
+        }
+        success {
+            echo 'Terraform plan generated and emailed successfully.'
+        }
+        failure {
+            echo 'Terraform validation or plan generation failed!'
+            script {
+                if (GIT_COMMIT_EMAIL) {
+                    emailext(
+                        subject: "Terraform CI FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                        body: "Terraform validation or plan generation failed. Check Jenkins logs at ${env.BUILD_URL}",
+                        to: GIT_COMMIT_EMAIL
+                    )
+                }
+            }
+        }
+    }
+}

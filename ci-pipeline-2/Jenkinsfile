@@ -1,0 +1,230 @@
+// =============================================================================
+// Pipeline 2: Terraform Apply Pipeline (Post-Merge Workflow)
+// =============================================================================
+// Purpose:
+//   This pipeline is triggered after a Pull Request is merged into main.
+//   It applies Terraform changes to the infrastructure.
+//
+// Trigger:
+//   GitHub webhook (PR merged) → GenericTrigger → This Pipeline
+//
+// What it does:
+//   1. Receives webhook payload indicating PR was merged
+//   2. Clones the Terraform repository from the main branch
+//   3. Runs terraform fmt, init, validate
+//   4. Runs terraform apply -auto-approve to apply changes
+//
+// When to use:
+//   - Automatically applying infrastructure changes after PR approval
+//   - Keeping Terraform state in sync with code in main branch
+//   - Automated deployments to development/staging environments
+//
+// Common mistakes:
+//   - Using -auto-approve in production without a manual approval step
+//   - Forgetting to configure backend state locking
+//   - Not reviewing the plan before applying
+//   - Using credentials that don't have access to the Terraform state backend
+//
+// Production considerations:
+//   - REMOVE -auto-approve in production! Use manual approval gates instead
+//   - Use remote state with locking (S3 + DynamoDB, GCS + etc.)
+//   - Add a pre-apply stage that generates and emails the plan for review
+//   - Implement drift detection before applying
+//   - Use Terraform Cloud/Enterprise for collaboration and governance
+//   - Tag infrastructure changes in version control for audit trail
+// =============================================================================
+
+pipeline {
+    // Use any available agent - in production, use a labeled agent with
+    // Terraform pre-installed (e.g., agent { label 'terraform' })
+    agent any
+
+    // =====================================================================
+    // CONFIGURATION - CUSTOMIZE THESE VALUES FOR YOUR ENVIRONMENT
+    // =====================================================================
+    // To configure:
+    //   1. Create a GitHub credential in Jenkins:
+    //      Jenkins → Credentials → System → Global → Add Credentials
+    //      Kind: Username with password (or SSH Username with private key)
+    //      Username: your-github-username
+    //      Password: GitHub Personal Access Token (with repo scope)
+    //      ID: TERRAFORM_GIT_CREDENTIALS_ID  <-- Use this ID below
+    //
+    //   2. Set TERRAFORM_REPO_URL to your Terraform repository
+    //      Example: https://github.com/khiem-nguyen-ict/khiem-dc11-terraform.git
+    //
+    //   3. IMPORTANT: In production, remove '-auto-approve' from
+    //      'terraform apply' and use manual approval gates instead.
+    // =====================================================================
+    environment {
+        // -----------------------------------------------------------------
+        // Git Repository Configuration
+        // -----------------------------------------------------------------
+        // TODO: Replace with your Terraform repository URL
+        // The repository URL to clone for applying Terraform changes
+        // Example: https://github.com/<YOUR_GITHUB_ORG>/<YOUR_TERRAFORM_REPO>.git
+        TERRAFORM_REPO_URL = 'https://github.com/khiem-nguyen-ict/khiem-dc11-terraform.git'
+
+        // TODO: Replace with your Jenkins Credentials ID for Git access
+        // How to find/create this:
+        //   1. Go to Jenkins → Manage Jenkins → Credentials
+        //   2. Click "System" → "Global credentials"
+        //   3. Click "Add Credentials"
+        //   4. Kind: "Username with password"
+        //   5. Username: your-github-username
+        //   6. Password: GitHub Personal Access Token (classic) with 'repo' scope
+        //   7. ID: terraform-repo-credentials  <-- copy this ID here
+        // Common mistake: Using 'git' as username (use your actual GitHub username)
+        TERRAFORM_GIT_CREDENTIALS_ID = 'terraform-repo-credentials'
+
+        // -----------------------------------------------------------------
+        // Email Configuration
+        // -----------------------------------------------------------------
+        // TODO: Set your email for notifications
+        // Configured in Jenkins → Manage Jenkins → Configure System → E-mail Notification
+        EMAIL_SUBJECT_PREFIX = '[Terraform Apply] Infrastructure Change'
+
+        // =====================================================================
+        // END OF CONFIGURATION - No need to edit below unless customizing
+        // =====================================================================
+    }
+
+    triggers {
+        GenericTrigger(
+            // TODO: Configure these variables based on your GitHub webhook payload
+            // The '$' syntax extracts values from the webhook JSON payload
+            genericVariables: [
+                // 'action' captures the GitHub action type (e.g., 'closed' for merged PRs)
+                // Path explanation: $.action means "the 'action' field from the root of the JSON"
+                [key: 'action', value: '$.action'],
+                // 'ref' captures the target branch of the PR
+                // Path explanation: $.pull_request.base.ref means:
+                //   "Go to 'pull_request', then 'base', then get the 'ref' field"
+                [key: 'ref', value: '$.pull_request.base.ref']
+            ],
+            causeString: 'Webhook PR triggered ($action) in branch $ref',
+            token: '123456',
+            // TODO: Configure token credential if using secret webhook validation:
+            // tokenCredentialId: 'github-webhook-token',
+            printContributedVariables: true,
+            printPostContent: true,
+            silentResponse: false,
+            shouldNotFlatten: false
+        )
+    }
+
+    stages {
+        // =====================================================================
+        // Stage: Run Terraform Code On Pipeline 2
+        // =====================================================================
+        // This stage:
+        //   - Clones the repository from main branch (post-merge)
+        //   - Runs terraform fmt, init, validate
+        //   - Applies the infrastructure changes (-auto-approve)
+        //
+        // SECURITY WARNING:
+        //   In production, NEVER use '-auto-approve'. Add a manual approval
+        //   step or a separate planning stage that requires human review.
+        // =====================================================================
+        stage('Run Terraform Code On Pipeline 2') {
+            steps {
+                // -----------------------------------------------------------------
+                // Step 1: Clone the Terraform repository
+                // -----------------------------------------------------------------
+                // TODO: Ensure TERRAFORM_REPO_URL and TERRAFORM_GIT_CREDENTIALS_ID
+                // are configured above before running this pipeline.
+                //
+                // Note: We intentionally clone 'main' branch here because this
+                // pipeline runs AFTER the PR is merged into main.
+                git branch: 'main',
+                    credentialsId: "${TERRAFORM_GIT_CREDENTIALS_ID}",
+                    url: "${TERRAFORM_REPO_URL}"
+
+                // List files to verify clone worked
+                sh "ls -lat"
+
+                // -----------------------------------------------------------------
+                // Step 2: Run Terraform commands
+                // -----------------------------------------------------------------
+                // NOTE: These commands assume:
+                //   - Terraform is installed on the agent
+                //   - Backend configuration is in the repo (or passed via -backend-config)
+                //   - The agent has network access to the backend (S3, GCS, etc.)
+
+                // terraform fmt - checks and fixes formatting
+                // Production note: In CI, use 'terraform fmt -check' to fail on bad formatting
+                sh "terraform fmt"
+
+                // terraform init - initializes the working directory
+                // -reconfigure: forces re-initialization even if already initialized
+                // Production note: Point to a remote backend with state locking
+                sh "terraform init -reconfigure"
+
+                // terraform validate - validates the configuration
+                // Returns non-zero exit code if validation fails
+                sh "terraform validate"
+
+                // -----------------------------------------------------------------
+                // Step 3: Apply Terraform changes
+                // -----------------------------------------------------------------
+                // DANGER: -auto-approve skips the interactive approval of the plan
+                //
+                // SAFER PRODUCTION ALTERNATIVE:
+                //   Option A: Manual approval gate in Jenkins
+                //     stage('Approval') {
+                //       steps {
+                //         input message: 'Apply Terraform changes?', ok: 'Apply'
+                //       }
+                //     }
+                //     stage('Apply') {
+                //       steps {
+                //         sh 'terraform apply -auto-approve'
+                //       }
+                //     }
+                //
+                //   Option B: Terraform Cloud/Enterprise with policy checks
+                //   Option C: Atlantis for PR-based Terraform workflows
+                //
+                // Before applying in production, ALWAYS:
+                //   1. Run 'terraform plan' and review the output
+                //   2. Ensure state is backed up or versioned
+                //   3. Verify backend locking is configured
+                //   4. Have a rollback plan
+                sh "terraform validate && terraform apply -auto-approve"
+            }
+        }
+    }
+
+    // =====================================================================
+    // Post-build actions
+    // =====================================================================
+    post {
+        always {
+            echo 'Pipeline 2 completed. Cleaning up workspace...'
+            cleanWs()
+        }
+        success {
+            echo 'Terraform apply completed successfully.'
+            script {
+                // TODO: Configure email notifications in Jenkins
+                // Jenkins → Manage Jenkins → Configure System → E-mail Notification
+                emailext(
+                    subject: "${EMAIL_SUBJECT_PREFIX}: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                    body: "Terraform changes applied successfully to ${env.GIT_BRANCH}.\nBuild URL: ${env.BUILD_URL}",
+                    to: 'nguyenthanhkhiemvn@gmail.com'
+                )
+            }
+        }
+        failure {
+            echo 'Terraform apply failed!'
+            script {
+                // Send alert email on failure
+                emailext(
+                    subject: "${EMAIL_SUBJECT_PREFIX} FAILED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                    body: "Terraform apply failed. Manual intervention may be required.\nBuild URL: ${env.BUILD_URL}",
+                    to: 'nguyenthanhkhiemvn@gmail.com'
+                )
+            }
+        }
+    }
+}

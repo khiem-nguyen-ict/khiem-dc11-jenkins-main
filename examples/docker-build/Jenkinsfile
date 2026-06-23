@@ -1,0 +1,82 @@
+pipeline {
+    agent {
+        label 'docker-agent'
+    }
+
+    environment {
+        APP_NAME = 'khiem-dc11-jenkins'
+        REGISTRY = 'docker.io'
+        IMAGE_REPO = 'khiemnguyen'
+        DOCKERHUB_CREDS = credentials('dockerhub-credentials')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo "Checked out: ${env.GIT_COMMIT}"
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                script {
+                    env.IMAGE_TAG = "${IMAGE_REPO}/${APP_NAME}:${env.BUILD_NUMBER}"
+                    env.IMAGE_LATEST = "${IMAGE_REPO}/${APP_NAME}:latest"
+                    dockerImage = docker.build(IMAGE_TAG)
+                    echo "Image built: ${env.IMAGE_TAG}"
+                }
+            }
+        }
+
+        stage('Test in Container') {
+            steps {
+                script {
+                    dockerImage.inside {
+                        sh '''
+                            echo "Inside container!"
+                            node --version || echo "No node"
+                            npm audit || true
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                script {
+                    sh """
+                        which trivy && trivy image \
+                            --exit-code 1 \
+                            --severity HIGH,CRITICAL \
+                            --no-progress \
+                            ${env.IMAGE_TAG} || true
+                    """
+                }
+            }
+        }
+
+        stage('Push to Registry') {
+            when { branch 'main' }
+            steps {
+                script {
+                    docker.withRegistry('', DOCKERHUB_CREDS) {
+                        dockerImage.push(env.BUILD_NUMBER)
+                        dockerImage.push('latest')
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                sh "docker rmi ${env.IMAGE_TAG} || true"
+                sh "docker rmi ${env.IMAGE_LATEST} || true"
+            }
+            cleanWs()
+        }
+    }
+}

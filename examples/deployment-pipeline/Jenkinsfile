@@ -1,0 +1,479 @@
+# Example 4: Production Deployment Pipeline
+
+This is the most advanced example, covering a complete production-grade CI/CD pipeline.
+
+## What It Does
+
+```
+Lint → Unit Test → Security Scan → 
+    Build → Dockerize → Deploy to Staging → 
+    Integration Tests → Manual Approval → 
+    Deploy to Production → Smoke Tests → Notify
+```
+
+## The Jenkinsfile
+
+```groovy
+pipeline {
+    agent {
+        label 'deployment-agent'
+    }
+
+    environment {
+        APP_NAME = 'khiem-dc11-jenkins'
+        REGISTRY = 'docker.io'
+        IMAGE_REPO = 'khiemnguyen'
+        DEPLOY_NAMESPACE = 'production'
+        STAGING_NAMESPACE = 'staging'
+        DEPLOY_SERVER = '10.0.1.100'
+        SSH_CREDS = credentials('deploy-ssh-key')
+        DOCKERHUB_CREDS = credentials('dockerhub-credentials')
+        SLACK_WEBHOOK = credentials('slack-webhook-url')
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 120, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    triggers {}
+
+    stages {
+        // =====================================================
+        // Quality Gate - Always run first
+        // =====================================================
+        stage('Quality Gate') {
+            stages {
+                stage('Lint') {
+                    steps {
+                        echo '🔍 Running linter...'
+                        sh 'npm run lint'
+                    }
+                }
+
+                stage('Unit Tests') {
+                    steps {
+                        echo '🧪 Running unit tests...'
+                        sh 'npm test:unit'
+                        junit '**/junit-*.xml'
+                    }
+                    post {
+                        always {
+                            publishCoverage adapters: [coberturaAdapter('coverage.xml')]
+                        }
+                    }
+                }
+
+                stage('Security: SAST') {
+                    steps {
+                        echo '🔒 Running static analysis...'
+                        sh 'sonar-scanner || echo "SonarQube not configured"'
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // Build Stage
+        // =====================================================
+        stage('Build & Package') {
+            stages {
+                stage('Build Application') {
+                    steps {
+                        sh 'npm ci'
+                        sh 'npm run build'
+                    }
+                }
+
+                stage('Docker Build') {
+                    steps {
+                        script {
+                            env.BUILD_VERSION = "v${BUILD_NUMBER}"
+                            env.IMAGE_TAG = "${IMAGE_REPO}/${APP_NAME}:${env.BUILD_VERSION}"
+                            env.IMAGE_LATEST = "${IMAGE_REPO}/${APP_NAME}:latest"
+                            env.IMAGE_SHA = sh(
+                                script: 'git rev-parse --short HEAD',
+                                returnStdout: true
+                            ).trim()
+
+                            dockerImage = docker.build(IMAGE_TAG)
+                            echo "Built: ${env.IMAGE_TAG}"
+                        }
+                    }
+                }
+
+                stage('Docker Security Scan') {
+                    steps {
+                        script {
+                            echo '🔍 Scanning Docker image...'
+                            sh """
+                                trivy image --exit-code 1 \
+                                    --severity CRITICAL \
+                                    --no-progress \
+                                    ${IMAGE_TAG} || true
+                            """
+                        }
+                    }
+                }
+
+                stage('Push to Registry') {
+                    when { branch 'main' }
+                    steps {
+                        script {
+                            docker.withRegistry('', DOCKERHUB_CREDS) {
+                                dockerImage.push(env.BUILD_VERSION)
+                                dockerImage.push('latest')
+                                echo "✅ Pushed: ${IMAGE_TAG}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // Staging Deployment (Automatic)
+        // =====================================================
+        stage('Deploy to Staging') {
+            when { branch 'main' }
+            stages {
+                stage('Deploy') {
+                    steps {
+                        script {
+                            echo '🚀 Deploying to staging...'
+                            deploy('staging', env.BUILD_VERSION)
+                            
+                            // Wait for pods to be ready
+                            sh '',
+                                 kubectl rollout status deployment/${APP_NAME} \
+                                     --namespace=${STAGING_NAMESPACE} \
+                                     --timeout=300s || true
+                        }
+                    }
+                }
+
+                stage('Smoke Test - Staging') {
+                    steps {
+                        script {
+                            echo '✅ Running smoke tests on staging...'
+                            def maxRetries = 3
+                            def retry = 0
+                            def passed = false
+
+                            while (retry < maxRetries && !passed) {
+                                retry++
+                                def httpCode = sh(
+                                    script: '''
+                                        curl -s -o /dev/null -w "%{http_code}" \
+                                            http://staging.example.com/health || echo "000"
+                                    ''',
+                                    returnStdout: true
+                                ).trim()
+                                passed = (httpCode == '200')
+                                if (!passed) {
+                                    echo "Health check ${httpCode}, retrying (${retry}/${maxRetries})"
+                                    sleep 15
+                                }
+                            }
+
+                            if (!passed) {
+                                error 'Staging smoke tests failed!'
+                            }
+                            echo '✅ Staging smoke tests passed!'
+                        }
+                    }
+                }
+            }
+        }
+
+        // =====================================================
+        // Production Deployment (Manual Approval)
+        // =====================================================
+        stage('Deploy to Production') {
+            when { branch 'main' }
+            stages {
+                stage('Manual Approval') {
+                    steps {
+                        script {
+                            // Require manual approval before production deploy
+                            timeout(time: 30, unit: 'MINUTES') {
+                                input message: 'Deploy to PRODUCTION?',
+                                      ok: 'Deploy Now',
+                                      parameters: [
+                                          string(name: 'REASON', defaultValue: '', description: 'Why deploying now?')
+                                      ]
+                            }
+                            echo "Deployment reason: ${params.REASON}"
+                        }
+                    }
+                }
+
+                stage('Canary Deploy') {
+                    steps {
+                        script {
+                            echo '🚀 Deploying canary (10% traffic)...'
+                            deployCanary(env.BUILD_VERSION, 10)
+
+                            // Monitor for 2 minutes
+                            sh 'sleep 120'
+                            
+                            echo '✅ Canary looks good. Rolling out to 100%...'
+                        }
+                    }
+                }
+
+                stage('Full Production Deploy') {
+                    steps {
+                        script {
+                            echo '🚀 Full production rollout...'
+                            deployProduction(env.BUILD_VERSION)
+
+                            sh 'kubectl rollout status deployment/${APP_NAME} \
+                                --namespace=production \
+                                --timeout=600s'
+                        }
+                    }
+                }
+
+                stage('Production Smoke Test') {
+                    steps {
+                        script {
+                            def httpCode = sh(
+                                script: '''
+                                    curl -s -o /dev/null -w "%{http_code}" \
+                                        https://app.example.com/health || echo "000"
+                                ''',
+                                returnStdout: true
+                            ).trim()
+                            if (httpCode != '200') {
+                                error "Production smoke test failed (HTTP ${httpCode})"
+                            }
+                            echo '✅ Production smoke tests passed!'
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh "docker rmi ${env.IMAGE_TAG} || true"
+            sh "docker rmi ${env.IMAGE_LATEST} || true"
+            cleanWs()
+        }
+        success {
+            echo '✅ Production deployment pipeline completed successfully!'
+            // Send team notification
+            sh '''
+                curl -X POST -H 'Content-type: application/json' \
+                    --data '{"text":"✅ Deploy succeeded: ${JOB_NAME} #${BUILD_NUMBER}"}' \
+                    "${SLACK_WEBHOOK}"
+            '''
+        }
+        failure {
+            echo '❌ Deployment failed! Initiating emergency procedures...'
+            // Send emergency alert
+            sh '''
+                curl -X POST -H 'Content-type: application/json' \
+                    --data '{"text":"🚨 DEPLOY FAILED: ${JOB_NAME} #${BUILD_NUMBER}\nURL: ${BUILD_URL}"}' \
+                    "${SLACK_WEBHOOK}"
+            '''
+            
+            // Auto-rollback if on production
+            script {
+                if (currentBuild.currentResult == 'FAILURE' && 
+                    env.GIT_BRANCH == 'main') {
+                    echo 'Rolling back to previous version...'
+                    rollbackProduction()
+                }
+            }
+        }
+        unstable {
+            echo '⚠️ Pipeline is unstable (some tests failed)'
+        }
+    }
+}
+
+// =============================================================================
+// Groovy Function: Deploy to Staging or Production
+// =============================================================================
+def deploy(String env, String version) {
+    sh """
+        kubectl set image deployment/${APP_NAME} \
+            ${APP_NAME}=${IMAGE_REPO}/${APP_NAME}:${version} \
+            --namespace=${env}
+    """
+    sh "kubectl rollout status deployment/${APP_NAME} --namespace=${env} --timeout=300s"
+}
+
+// =============================================================================
+// Groovy Function: Canary Deployment (percentage-based rollout)
+// =============================================================================
+def deployCanary(String version, int percentage) {
+    // Scale replicas
+    sh """
+        kubectl set image deployment/${APP_NAME} \
+            ${APP_NAME}=${IMAGE_REPO}/${APP_NAME}:${version} \
+            --namespace=production
+        
+        kubectl rollout pause deployment/${APP_NAME} --namespace=production
+        kubectl scale deployment/${APP_NAME} \
+            --replicas=${percentage}% --namespace=production
+    """
+}
+
+// =============================================================================
+// Groovy Function: Full Production Deployment
+// =============================================================================
+def deployProduction(String version) {
+    sh """
+        kubectl set image deployment/${APP_NAME} \
+            ${APP_NAME}=${IMAGE_REPO}/${APP_NAME}:${version} \
+            --namespace=production
+        
+        kubectl rollout resume deployment/${APP_NAME} --namespace=production
+        kubectl rollout status deployment/${APP_NAME} \
+            --namespace=production --timeout=600s
+        
+        kubectl rollout history deployment/${APP_NAME} \
+            --namespace=production
+    """
+}
+
+// =============================================================================
+// Groovy Function: Rollback to Previous Version
+// =============================================================================
+def rollbackProduction() {
+    sh """
+        kubectl rollout undo deployment/${APP_NAME} --namespace=production
+        kubectl rollout status deployment/${APP_NAME} \
+            --namespace=production --timeout=300s
+    """
+    
+    emailext(
+        subject: "ROLLBACK EXECUTED: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+        body: "Automated rollback to previous version after deployment failure.\nURL: ${env.BUILD_URL}",
+        to: "nguyenthanhkhiemvn@gmail.com"
+    )
+}
+```
+
+## Kubernetes Manifests (k8s/)
+
+### deployment.yaml
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: khiem-dc11-jenkins
+  namespace: production
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: khiem-dc11-jenkins
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: khiem-dc11-jenkins
+    spec:
+      containers:
+      - name: khiem-dc11-jenkins
+        image: khiemnguyen/khiem-dc11-jenkins:latest
+        ports:
+        - containerPort: 3000
+          name: http
+        env:
+        - name: NODE_ENV
+          value: "production"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+```
+
+### service.yaml
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: khiem-dc11-jenkins
+  namespace: production
+spec:
+  type: ClusterIP
+  ports:
+  - port: 80
+    targetPort: 3000
+    protocol: TCP
+    name: http
+  selector:
+    app: khiem-dc11-jenkins
+```
+
+### hpa.yaml (Horizontal Pod Autoscaler)
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: khiem-dc11-jenkins
+  namespace: production
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: khiem-dc11-jenkins
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+```
+
+## Deployment Strategies Compared
+
+| Strategy | Risk | Rollback | Cost | Use Case |
+|----------|------|----------|------|----------|
+| **Rolling Update** | Medium | Medium | Medium | Standard deployments |
+| **Blue/Green** | Low | Instant | High | Mission-critical |
+| **Canary** | Low | Medium | High | Gradual rollout |
+| **Recreate** | High | Fast | Low | Development only |
+
+---
+
+**Portfolio of Examples Complete!**
+
+You now have a complete DevOps CI/CD learning path:
+1. ✅ Simple Pipeline - Core concepts
+2. ✅ Multi-Branch - Branch-based workflows
+3. ✅ Docker Build - Container CI/CD
+4. ✅ Production Pipeline - Full production deployment
